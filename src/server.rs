@@ -1377,12 +1377,23 @@ impl AgentGraphServer {
                 .and_then(|s| s.count_live_graphs().ok())
                 .unwrap_or(graphs.len() as i64);
 
+            let retained_execution_count = run_ids.len();
+            // Durable inventory is authoritative when configured. The
+            // process-local run manager is only a retained/live view.
+            let total_execution_count = match self.store.as_ref() {
+                Some(store) => store
+                    .count_executions()
+                    .map_err(|_| internal_error("Durable execution inventory unavailable"))?
+                    as usize,
+                None => retained_execution_count,
+            };
+
             return Ok(structured_output(serde_json::json!({
                 "graphs": graph_names,
                 "graph_count": graph_count,
-                "execution_count": run_ids.len(),
-                "retained_execution_count": run_ids.len(),
-                "total_execution_count": run_ids.len(),
+                "execution_count": total_execution_count,
+                "retained_execution_count": retained_execution_count,
+                "total_execution_count": total_execution_count,
                 "base_url": self.safe_provider_label(),
                 "default_model": self.default_model,
                 "build": crate::transport::build_identity(),

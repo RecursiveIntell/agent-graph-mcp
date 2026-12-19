@@ -1703,6 +1703,15 @@ impl PersistentStore {
         Ok(OperatorRetentionResult::Applied { receipt_id })
     }
 
+    /// Count all executions in the durable inventory. This is intentionally
+    /// distinct from the process-local run manager, which may retain only a
+    /// bounded subset of runs after restart or eviction.
+    pub fn count_executions(&self) -> Result<i64, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row("SELECT COUNT(*) FROM executions", [], |r| r.get(0))
+            .map_err(|e| e.to_string())
+    }
+
     /// Tombstone-aware count of live graphs (B3 — store-authoritative
     /// capacity). Used by `graph_create` capacity checks and `graph_status`
     /// so operator purges are visible to every connection immediately.
