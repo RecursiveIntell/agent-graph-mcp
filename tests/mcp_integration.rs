@@ -1186,6 +1186,38 @@ fn approval_tools_require_durable_sqlite_state() {
 }
 
 #[test]
+fn server_status_uses_durable_execution_inventory_and_reports_memory_separately() {
+    let temp = tempfile::tempdir().expect("temp graph database");
+    let mut mcp = Mcp::new_with_data_dir(temp.path());
+    mcp.call(
+        "graph_create",
+        json!({"spec":{"name":"inventory","entry":"x","nodes":[{"id":"x","type":"passthrough"}],"edges":[{"from":"x","to":"END"}]}}),
+    );
+    let completed = mcp.call("graph_execute", json!({"graph_id":"inventory","input":{}}));
+    assert_eq!(completed["data"]["success"], true);
+
+    // Model historical durable executions that are no longer retained in this
+    // process. These fixture rows are disposable and do not alter receipt or
+    // verification history for the real execution above.
+    let connection = Connection::open(temp.path().join("agent-graph.db")).expect("database");
+    for index in 0..8 {
+        connection
+            .execute(
+                "INSERT INTO executions (run_id, graph_name, graph_hash, status, input_json, started_at)
+                 VALUES (?1, 'inventory', 'fixture-hash', 'completed', '{}', '2026-12-18T00:00:00Z')",
+                rusqlite::params![format!("historical-{index}")],
+            )
+            .expect("insert historical execution inventory fixture");
+    }
+    drop(connection);
+
+    let status = mcp.call("graph_status", json!({"resource":"server"}));
+    assert_eq!(status["data"]["retained_execution_count"], 1);
+    assert_eq!(status["data"]["total_execution_count"], 9);
+    assert_eq!(status["data"]["execution_count"], 9);
+}
+
+#[test]
 fn status_exposes_only_available_durability_capabilities() {
     let mut mcp = Mcp::new();
     let status = mcp.call("graph_status", json!({"resource":"server"}));
@@ -1199,6 +1231,9 @@ fn status_exposes_only_available_durability_capabilities() {
     );
     assert_eq!(status["data"]["capabilities"]["durable_resume"], false);
     assert_eq!(status["data"]["capabilities"]["hitl"], "unavailable");
+    assert_eq!(status["data"]["execution_count"], 0);
+    assert_eq!(status["data"]["retained_execution_count"], 0);
+    assert_eq!(status["data"]["total_execution_count"], 0);
 
     let temp = tempfile::tempdir().expect("temp graph database");
     let mut persisted = Mcp::new_with_data_dir(temp.path());
