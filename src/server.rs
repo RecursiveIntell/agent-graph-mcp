@@ -22,10 +22,13 @@ use std::path::PathBuf;
 use crate::evidence::{digest, validate_witness_capture, WitnessCapture, WitnessError};
 use crate::run_artifact::{page_verified_artifact, ArtifactPageError};
 use crate::run_manager::{initial_state_for_input, ResumedRun, RunBudgets, RunManager};
+use crate::spec::NodeType;
 use crate::spec::{
     ensure_size, parse_and_validate, validate_max_graphs, GraphSpec, DEFAULT_MAX_GRAPHS,
     MAX_INPUT_BYTES,
 };
+use crate::step_checkpoint::{StepCheckpoint, StepResume};
+use crate::store::StoredStep;
 use crate::store::{
     ApprovalError, ApprovalRecord, CheckpointError, CheckpointRecord, GraphDeleteResult,
     PersistentStore,
@@ -262,6 +265,7 @@ fn compact_run_projection(record: &Value) -> Value {
         "budget_counters",
         "budget_exhausted",
         "replay_capability",
+        "resume_available",
     ] {
         if let Some(value) = record.get(key) {
             result.insert(key.into(), value.clone());
@@ -1184,6 +1188,11 @@ impl AgentGraphServer {
                 if matches!(r.status.as_str(), "completed" | "failed" | "cancelled") {
                     (r.status.clone(), Some(r.public()), None)
                 } else if Instant::now() >= deadline {
+                    if let Some(store) = self.store.as_ref() {
+                        if let Err(error) = store.cancel_step_checkpoint(&run_id) {
+                            tracing::error!(%run_id, %error, "cancellation not recorded for resume");
+                        }
+                    }
                     let cancellation = runs.cancel(&run_id).unwrap_or_else(
                         |_| serde_json::json!({"run_id": run_id, "status": "cancellation_requested"}),
                     );
@@ -1429,6 +1438,7 @@ impl AgentGraphServer {
                     "events": if self.store.is_some() { "terminal_persisted_projection_with_sqlite_fallback" } else { "volatile_in_memory_only" },
                     "event_replay": "not_replayable_execution",
                     "restart_recovery": "interrupted_non_resumable",
+                    "step_resume": if durable_integrity { "manual_from_last_completed_step; see resume_available on each run" } else { "unavailable" },
                     "budgets": {
                         "max_wall_clock_ms": "enforced",
                         "max_nodes": "enforced_at_engine_superstep_boundary",
@@ -1930,6 +1940,284 @@ impl AgentGraphServer {
             Some(&checkpoint.graph_version),
             Some(&run_id),
         ))
+    }
+
+    /// Everything that must hold before a step checkpoint may run again.
+    fn step_resume_plan(
+        &self,
+        store: &PersistentStore,
+        run_id: &str,
+        stored: StoredStep,
+    ) -> Result<(StepCheckpoint, RegisteredGraph, String), (String, &'static str)> {
+        let checkpoint = match stored {
+            StoredStep::Ready(checkpoint) => *checkpoint,
+            StoredStep::Resumed(by) => {
+                return Err((
+                    format!("run was already resumed as '{by}'"),
+                    "RUN_ALREADY_RESUMED",
+                ))
+            }
+            StoredStep::Cancelled => return Err(("run was cancelled".into(), "RUN_NOT_RESUMABLE")),
+            StoredStep::Corrupt => {
+                return Err((
+                    "step checkpoint integrity validation failed".into(),
+                    "CHECKPOINT_INTEGRITY_FAILURE",
+                ))
+            }
+            StoredStep::Missing => {
+                return Err(("run has no step checkpoint".into(), "CHECKPOINT_NOT_FOUND"))
+            }
+        };
+        let persistence = |error: String| (error, "CHECKPOINT_PERSISTENCE_FAILURE");
+        let status = store
+            .execution_status(run_id)
+            .map_err(persistence)?
+            .unwrap_or_default();
+        if !matches!(status.as_str(), "failed" | "interrupted_non_resumable") {
+            return Err((
+                format!("only failed or interrupted runs can be resumed; run is '{status}'"),
+                "RUN_NOT_RESUMABLE",
+            ));
+        }
+        if checkpoint.frontier.is_empty() {
+            return Err((
+                "every step completed; there is nothing left to run".into(),
+                "RUN_NOT_RESUMABLE",
+            ));
+        }
+        if !store
+            .graph_execution_allowed(&checkpoint.graph_id)
+            .map_err(persistence)?
+        {
+            return Err(("graph is not executable".into(), "GRAPH_NOT_EXECUTABLE"));
+        }
+        let graph = self
+            .resolve_graph(&checkpoint.graph_id, Some(&checkpoint.graph_version))
+            .map_err(|_| {
+                (
+                    "the graph version this run used is unavailable".to_owned(),
+                    "GRAPH_VERSION_UNAVAILABLE",
+                )
+            })?;
+        if checkpoint.completed_steps >= graph.spec.max_iterations.unwrap_or(64) as u64 {
+            return Err((
+                "the run already used every allowed step".into(),
+                "RUN_NOT_RESUMABLE",
+            ));
+        }
+        if checkpoint
+            .frontier
+            .iter()
+            .any(|node| !graph.spec.nodes.iter().any(|spec| &spec.id == node))
+        {
+            return Err((
+                "step checkpoint names a node the graph does not have".into(),
+                "CHECKPOINT_INTEGRITY_FAILURE",
+            ));
+        }
+        if graph.spec.nodes.iter().any(|node| {
+            matches!(node.node_type, NodeType::HumanApproval)
+                && checkpoint.frontier.contains(&node.id)
+        }) {
+            return Err((
+                "the unfinished step waits on a human approval, which resume cannot supply".into(),
+                "RUN_NOT_RESUMABLE",
+            ));
+        }
+        if Self::may_cause_effects(store, &graph.spec, &checkpoint.frontier, 0) {
+            return Err((
+                "the unfinished step includes a tool call, which may already have run".into(),
+                "RESUME_UNSAFE_REPLAY",
+            ));
+        }
+        let input = store
+            .load_execution_contract(run_id)
+            .map_err(persistence)?
+            .ok_or_else(|| persistence("run input was not found".into()))?
+            .input
+            .to_string();
+        Ok((checkpoint, graph, input))
+    }
+
+    /// Whether replaying these nodes could repeat an effect outside the model.
+    fn may_cause_effects(
+        store: &PersistentStore,
+        spec: &GraphSpec,
+        nodes: &[String],
+        depth: u32,
+    ) -> bool {
+        spec.nodes
+            .iter()
+            .filter(|node| nodes.contains(&node.id))
+            .any(|node| match node.node_type {
+                NodeType::Tool | NodeType::External => true,
+                NodeType::Subgraph => {
+                    // Unknown or too deeply nested counts as unsafe.
+                    let inner = node
+                        .config
+                        .get("graph_name")
+                        .and_then(Value::as_str)
+                        .and_then(|name| store.load_graph(name).ok().flatten())
+                        .and_then(|(json, _)| serde_json::from_str::<GraphSpec>(&json).ok());
+                    match inner {
+                        Some(inner) if depth < 4 => {
+                            let all: Vec<String> =
+                                inner.nodes.iter().map(|n| n.id.clone()).collect();
+                            Self::may_cause_effects(store, &inner, &all, depth + 1)
+                        }
+                        _ => true,
+                    }
+                }
+                _ => false,
+            })
+    }
+
+    fn resume_from_step(
+        &self,
+        store: PersistentStore,
+        source_run_id: &str,
+        stored: StoredStep,
+        budgets: Option<Value>,
+    ) -> Result<Json<StructuredOutput>, ErrorData> {
+        let (source, graph, input_json) = match self.step_resume_plan(&store, source_run_id, stored)
+        {
+            Ok(plan) => plan,
+            Err((message, code)) => return Ok(error_output(message, code)),
+        };
+        let requested = budgets.unwrap_or_else(|| source.budgets.clone());
+        let budgets = match RunBudgets::parse(Some(&requested)) {
+            Ok(budgets) => budgets,
+            Err(error) => return Ok(error_output(error, "INVALID_BUDGETS")),
+        };
+        if let Some(limit) = &budgets {
+            let spent = &source.counters;
+            let exhausted = [
+                (limit.max_llm_calls, spent.llm_calls, "max_llm_calls"),
+                (limit.max_nodes, spent.nodes, "max_nodes"),
+                (
+                    limit.max_wall_clock_ms,
+                    spent.wall_clock_ms,
+                    "max_wall_clock_ms",
+                ),
+            ]
+            .into_iter()
+            .find(|(limit, used, _)| limit.is_some_and(|limit| *used >= limit));
+            if let Some((_, used, name)) = exhausted {
+                return Ok(error_output(
+                    format!("{name} is already spent ({used}); pass larger budgets to resume"),
+                    "BUDGET_EXHAUSTED",
+                ));
+            }
+        }
+        let input: Value = serde_json::from_str(&input_json)
+            .map_err(|e| internal_error(format!("stored run input: {e}")))?;
+        let Value::Object(state) = source.state.clone() else {
+            return Ok(error_output(
+                "step checkpoint state is not an object",
+                "CHECKPOINT_INTEGRITY_FAILURE",
+            ));
+        };
+
+        let runs = self
+            .runs
+            .lock()
+            .map_err(|e| internal_error(e.to_string()))?;
+        if let Err(error) = runs.reserve_async_slot() {
+            return Ok(error_output(error, "RUN_CAPACITY"));
+        }
+        let run_id = match runs.allocate_with_budgets(
+            &source.graph_id,
+            &source.graph_version,
+            input,
+            budgets.clone(),
+        ) {
+            Ok(run_id) => run_id,
+            Err(error) => {
+                runs.release_async_slot();
+                return Ok(error_output(error, "RUN_CAPACITY"));
+            }
+        };
+        let mut next = source.clone();
+        next.run_id = run_id.clone();
+        next.budgets = budgets
+            .as_ref()
+            .map(RunBudgets::requested_value)
+            .unwrap_or(Value::Null);
+        let claimed = store.claim_step_resume(source_run_id, &next, &input_json);
+        if !matches!(claimed, Ok(true)) {
+            runs.remove(&run_id);
+            runs.release_async_slot();
+            return Ok(match claimed {
+                Ok(_) => error_output(
+                    "run was already resumed by another request",
+                    "RUN_ALREADY_RESUMED",
+                ),
+                Err(error) => error_output(error, "CHECKPOINT_PERSISTENCE_FAILURE"),
+            });
+        }
+        if let Err(error) = runs.admit_reserved_async(&run_id) {
+            runs.release_async_slot();
+            return Err(internal_error(error));
+        }
+        let provenance = serde_json::json!({
+            "run_id": source_run_id,
+            "completed_steps": source.completed_steps,
+            "frontier": source.frontier,
+            "spent": source.counters,
+            "original_default_model": source.default_model,
+            "original_provider": source.provider,
+        });
+        let terminal_store = self.store.clone();
+        let completion_runs = runs.clone();
+        runs.start_step_resume(
+            run_id.clone(),
+            graph.spec,
+            self.base_url.clone(),
+            self.default_model.clone(),
+            store,
+            StepResume {
+                frontier: source.frontier.clone(),
+                state: state.into_iter().collect(),
+                completed_steps: source.completed_steps,
+                counters: source.counters.clone(),
+                provenance: provenance.clone(),
+            },
+            move |record| Self::persist_terminal_and_mark(completion_runs, terminal_store, record),
+        );
+        Ok(output_with_meta(
+            serde_json::json!({
+                "run_id": run_id,
+                "status": "running",
+                "resumed_from": provenance,
+            }),
+            Some(&source.graph_id),
+            Some(&source.graph_version),
+            Some(&run_id),
+        ))
+    }
+
+    /// Whether `graph_run_resume` would accept this run with enough budget.
+    fn resume_available(&self, run_id: &str) -> bool {
+        if self.host_grant_is_required() {
+            return false;
+        }
+        let Some(store) = self.store.as_ref() else {
+            return false;
+        };
+        store
+            .load_step_checkpoint(run_id)
+            .is_ok_and(|stored| self.step_resume_plan(store, run_id, stored).is_ok())
+    }
+
+    fn with_resume_available(&self, mut record: Value) -> Value {
+        let available = record
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(|run_id| self.resume_available(run_id));
+        if let (Some(available), Some(object)) = (available, record.as_object_mut()) {
+            object.insert("resume_available".into(), Value::Bool(available));
+        }
+        record
     }
 
     #[tool(
@@ -2446,13 +2734,14 @@ impl AgentGraphServer {
     }
 
     #[tool(
-        description = "Consume one deterministic-local checkpoint atomically and resume its pinned run exactly once."
+        description = "Resume a failed or interrupted run from its last completed step as a new run (pass run_id; a step that did not finish is replayed in full), or consume one deterministic-local checkpoint. Either happens at most once. Never automatic."
     )]
     fn graph_run_resume(
         &self,
         Parameters(RunResumeParams {
             checkpoint_id,
             run_id,
+            budgets,
         }): Parameters<RunResumeParams>,
     ) -> Result<Json<StructuredOutput>, ErrorData> {
         // LOCK contract-v1: resume is a launch-class effect. Under managed
@@ -2479,10 +2768,34 @@ impl AgentGraphServer {
                 "INVALID_PARAMS",
             ));
         }
+        if let (None, Some(run_id)) = (&checkpoint_id, &run_id) {
+            let stored = store.load_step_checkpoint(run_id).map_err(internal_error)?;
+            if !matches!(stored, StoredStep::Missing) {
+                return self.resume_from_step(store.clone(), run_id, stored, budgets);
+            }
+        }
+        if budgets.is_some() {
+            return Ok(error_output(
+                "budgets apply only to resuming a failed or interrupted run",
+                "INVALID_PARAMS",
+            ));
+        }
         let checkpoint =
             match store.load_resume_checkpoint(checkpoint_id.as_deref(), run_id.as_deref()) {
                 Ok(Some(record)) => record,
-                Ok(None) => return Ok(checkpoint_error_output(CheckpointError::NotFound)),
+                Ok(None) => {
+                    let finished = match run_id.as_deref() {
+                        Some(run_id) => store.execution_status(run_id).map_err(internal_error)?,
+                        None => None,
+                    };
+                    return Ok(match finished {
+                        Some(status) => error_output(
+                            format!("run is '{status}' and has no step checkpoint to resume"),
+                            "RUN_NOT_RESUMABLE",
+                        ),
+                        None => checkpoint_error_output(CheckpointError::NotFound),
+                    });
+                }
                 Err(error) => return Ok(checkpoint_error_output(error)),
             };
         if store
@@ -2627,6 +2940,7 @@ impl AgentGraphServer {
                     .ok()
                     .and_then(|runs| runs.get(&run_id).map(|record| record.public()))
                     .unwrap_or_else(|| r.public());
+                let public = self.with_resume_available(public);
                 return Ok(output_with_meta(public, None, None, Some(&run_id)));
             }
             if Instant::now() >= deadline {
@@ -2696,7 +3010,12 @@ impl AgentGraphServer {
             .store
             .as_ref()
             .ok_or_else(|| internal_error("triage requires SQLite store"))?;
-        match store.list_interrupted_runs(limit) {
+        let listed = store.list_interrupted_runs(limit).map(|runs| {
+            runs.into_iter()
+                .map(|run| self.with_resume_available(run))
+                .collect::<Vec<_>>()
+        });
+        match listed {
             Ok(runs) => Ok(structured_output(serde_json::json!({
                 "runs": runs,
                 "count": runs.len(),
@@ -2716,7 +3035,13 @@ impl AgentGraphServer {
             .lock()
             .map_err(|e| internal_error(e.to_string()))?;
         match runs.cancel(&run_id) {
-            Ok(_) => {}
+            Ok(_) => {
+                if let Some(store) = self.store.as_ref() {
+                    if let Err(error) = store.cancel_step_checkpoint(&run_id) {
+                        tracing::error!(%run_id, %error, "cancellation not recorded for resume");
+                    }
+                }
+            }
             Err(error) if error == "RUN_NOT_CANCELLABLE" => {
                 return Ok(error_output(
                     "terminal or checkpointed runs cannot be cancelled",
@@ -2771,7 +3096,8 @@ impl AgentGraphServer {
             .lock()
             .map_err(|e| internal_error(e.to_string()))?;
         if let Some(r) = runs.get(&run_id) {
-            let record = r.public();
+            drop(runs);
+            let record = self.with_resume_available(r.public());
             let result = if compact {
                 compact_run_projection(&record)
             } else {
@@ -2781,6 +3107,7 @@ impl AgentGraphServer {
         }
         drop(runs);
         if let Some(record) = self.stored_run(&run_id)? {
+            let record = self.with_resume_available(record);
             let result = if compact {
                 compact_run_projection(&record)
             } else {
@@ -3191,7 +3518,7 @@ impl AgentGraphServer {
     router = self.tool_router,
     name = "agent-graph-mcp",
     version = "0.3.0",
-    instructions = "Graph orchestration for bounded multi-step LLM workflows with parallel fan-out, conditional routing, state transforms, joins, cooperative cancellation, and optional enforced max_wall_clock_ms/max_nodes/max_llm_calls run budgets (max_llm_calls reserves each provider attempt before invocation; failed or timed-out attempts still count). Parallel unordered state writes require an explicit reducer. Cancellation can drop the local provider future on request, best effort; an underlying provider request may continue. Optional SQLite stores terminal projections plus explicit pre-execution checkpoints. Durable checkpoints, approvals, terminal receipts, and source witnesses require an external key file named by AGENT_GRAPH_INTEGRITY_KEY_PATH; without it their operations fail closed with INTEGRITY_KEY_REQUIRED. Deterministic local resume is limited to linear passthrough/state_transform chains and is never generic replay; uncheckpointed or ineligible runs remain interrupted_non_resumable after restart. SQLite-backed approvals can decide only an immutable deterministic-local checkpoint and resume that checkpoint; HumanApproval nodes and arbitrary external actions remain unsupported. Source witnesses are caller-supplied local captures: locators are never fetched, HMAC-authenticated witness integrity and bounded evidence spans are checked against SQLite, and source authority is not independently verified. Receipts provide integrity_only except a successfully resumed deterministic-local path, which reports deterministic_local_resume. Define graphs with graph_create, execute with graph_execute or graph_run_start, checkpoint with checkpoint:true, inspect with graph_run_get/wait/cancel/state/events/receipt/checkpoint, request or decide checkpoint approvals with graph_approval_request/decide, and resume with graph_run_resume."
+    instructions = "Graph orchestration for bounded multi-step LLM workflows with parallel fan-out, conditional routing, state transforms, joins, cooperative cancellation, and optional enforced max_wall_clock_ms/max_nodes/max_llm_calls run budgets (max_llm_calls reserves each provider attempt before invocation; failed or timed-out attempts still count). Parallel unordered state writes require an explicit reducer. Cancellation can drop the local provider future on request, best effort; an underlying provider request may continue. Optional SQLite stores terminal projections plus explicit pre-execution checkpoints. Durable checkpoints, approvals, terminal receipts, and source witnesses require an external key file named by AGENT_GRAPH_INTEGRITY_KEY_PATH; without it their operations fail closed with INTEGRITY_KEY_REQUIRED. With SQLite and an integrity key, a failed or interrupted run can be resumed manually with graph_run_resume(run_id): a new run continues from the last completed step, replaying the unfinished step in full, with budgets counted across both. Check resume_available first; a step containing a tool call is never replayed. Deterministic pre-execution checkpoints remain limited to linear passthrough/state_transform chains. SQLite-backed approvals can decide only an immutable deterministic-local checkpoint and resume that checkpoint; HumanApproval nodes and arbitrary external actions remain unsupported. Source witnesses are caller-supplied local captures: locators are never fetched, HMAC-authenticated witness integrity and bounded evidence spans are checked against SQLite, and source authority is not independently verified. Receipts provide integrity_only except a successfully resumed deterministic-local path, which reports deterministic_local_resume. Define graphs with graph_create, execute with graph_execute or graph_run_start, checkpoint with checkpoint:true, inspect with graph_run_get/wait/cancel/state/events/receipt/checkpoint, request or decide checkpoint approvals with graph_approval_request/decide, and resume with graph_run_resume."
 )]
 impl ServerHandler for AgentGraphServer {}
 
@@ -3466,6 +3793,7 @@ mod tests {
             .graph_run_resume(Parameters(RunResumeParams {
                 checkpoint_id: Some(direct_checkpoint.clone()),
                 run_id: None,
+                budgets: None,
             }))
             .expect("resume response");
         assert_eq!(direct.0.error_code.as_deref(), Some("RUN_CAPACITY"));

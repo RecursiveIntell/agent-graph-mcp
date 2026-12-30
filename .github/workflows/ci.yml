@@ -46,4 +46,5 @@ jobs:
           --test mcp_integration
           --test daemon_recovery
           --test tool_runtime
+          --test step_resume
           -- --test-threads=4

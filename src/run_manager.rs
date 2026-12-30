@@ -17,6 +17,7 @@ use crate::evidence::{bundle, digest, redact, validate_witness_dependencies};
 use crate::model_executor::ExecutorHandle;
 use crate::nodes::SubgraphExecutor;
 use crate::spec::{ensure_size, GraphSpec, MAX_OUTPUT_BYTES, MAX_STATE_BYTES};
+use crate::step_checkpoint::{StepCheckpoint, StepRecorder, StepResume};
 use crate::store::PersistentStore;
 
 const MAX_RUNS: usize = 100;
@@ -49,6 +50,7 @@ struct ExecuteOptions {
     store: Option<PersistentStore>,
     initial_state: Option<Value>,
     initial_counters: BudgetCounters,
+    step_resume: Option<StepResume>,
 }
 
 fn is_terminal(status: &str) -> bool {
@@ -248,7 +250,7 @@ fn terminalize_early_failure(manager: &RunManager, run_id: &str, error: String) 
     });
 }
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BudgetCounters {
     pub nodes: u64,
     pub llm_calls: u64,
@@ -537,6 +539,7 @@ impl RunManager {
                 store,
                 initial_state: None,
                 initial_counters: BudgetCounters::default(),
+                step_resume: None,
             },
         )
     }
@@ -553,7 +556,19 @@ impl RunManager {
             store,
             initial_state,
             initial_counters,
+            step_resume,
         } = options;
+        let (initial_state, initial_counters, resume_frontier, completed_steps, resumed_from) =
+            match step_resume {
+                Some(step) => (
+                    Some(Value::Object(step.state.into_iter().collect())),
+                    step.counters,
+                    Some(step.frontier),
+                    step.completed_steps,
+                    step.provenance,
+                ),
+                None => (initial_state, initial_counters, None, 0, Value::Null),
+            };
         self.update(run_id, |r| r.status = "running".into())?;
         let (
             input,
@@ -593,11 +608,42 @@ impl RunManager {
         // typed invocation ledger are created here, handed into the compiled
         // nodes, and read back at the terminal boundary so counters and
         // receipts reflect the same observed provider attempts.
-        let llm_calls = Arc::new(AtomicU64::new(0));
-        let node_calls = Arc::new(AtomicU64::new(0));
+        // Both counters are cumulative across the runs this one resumes.
+        let llm_calls = Arc::new(AtomicU64::new(initial_counters.llm_calls));
+        let node_calls = Arc::new(AtomicU64::new(initial_counters.nodes));
         let llm_invocations = Arc::new(Mutex::new(Vec::<Value>::new()));
         let max_llm_calls = budgets.as_ref().and_then(|budget| budget.max_llm_calls);
         let max_nodes = budgets.as_ref().and_then(|budget| budget.max_nodes);
+        let starting_state = initial_state
+            .or_else(|| resumed.then_some(record_state))
+            .unwrap_or_else(|| initial_state_for_input(&input));
+        // Managed runs are never resumable: a resume carries no host grant.
+        // Runs from a pre-execution checkpoint keep that path's own contract.
+        let recorder = store
+            .as_ref()
+            .filter(|store| !resumed && host_grant.is_none() && store.has_integrity_key())
+            .and_then(|store| {
+                StepRecorder::begin(
+                    store.clone(),
+                    StepCheckpoint {
+                        run_id: run_id.to_owned(),
+                        graph_id: record_graph_id.clone(),
+                        graph_version: record_graph_version.clone(),
+                        completed_steps,
+                        frontier: resume_frontier
+                            .clone()
+                            .unwrap_or_else(|| vec![spec.entry.clone()]),
+                        state: starting_state.clone(),
+                        budgets: budgets
+                            .as_ref()
+                            .map(RunBudgets::requested_value)
+                            .unwrap_or(Value::Null),
+                        counters: initial_counters.clone(),
+                        default_model: default_model.clone(),
+                        provider: provider.clone(),
+                    },
+                )
+            });
         // Subgraph executor: late-bound so nested subgraph calls resolve to this
         // same runner. Sub-runs share the parent's budget counters and cancellation
         // flags, use fresh event sinks, and are executed in-process (no separate
@@ -625,6 +671,7 @@ impl RunManager {
                 let node_calls = node_calls.clone();
                 let llm_invocations = llm_invocations.clone();
                 let subgraph_depth = subgraph_depth.clone();
+                let recorder = recorder.clone();
                 move |graph_name: String, input: Value, _depth: u32| {
                     let holder = holder.clone();
                     let store = store.clone();
@@ -640,6 +687,7 @@ impl RunManager {
                     let host_grant = host_grant_for_subgraphs.clone();
                     let run_id = parent_run_id.clone();
                     let subgraph_depth = subgraph_depth.clone();
+                    let recorder = recorder.clone();
                     Box::pin(async move {
                         let Some(store) = store.as_ref() else {
                             return Err("subgraph: store unavailable".into());
@@ -679,6 +727,9 @@ impl RunManager {
                                 subgraph: sub_executor,
                                 subgraph_depth: subgraph_depth.clone(),
                                 subgraph_limit,
+                                recorder,
+                                save_steps: false,
+                                resume_frontier: None,
                             },
                         )?;
                         // Sub-execution is awaited inside the engine's async runtime;
@@ -744,11 +795,11 @@ impl RunManager {
                 subgraph: Some(sub_runner),
                 subgraph_depth,
                 subgraph_limit,
+                recorder: recorder.clone(),
+                save_steps: true,
+                resume_frontier: resume_frontier.clone(),
             },
         )?;
-        let starting_state = initial_state
-            .or_else(|| resumed.then_some(record_state))
-            .unwrap_or_else(|| initial_state_for_input(&input));
         let Value::Object(map) = starting_state else {
             return Err("checkpoint state must be a JSON object".into());
         };
@@ -764,34 +815,51 @@ impl RunManager {
         );
         let snapshot = state.clone();
         let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-        let base_iteration_limit = spec.max_iterations.unwrap_or(64);
+        let base_iteration_limit = spec
+            .max_iterations
+            .unwrap_or(64)
+            .saturating_sub(completed_steps as usize);
         let budget_iteration_limit =
             budgets
                 .as_ref()
                 .and_then(|budget| budget.max_nodes)
                 .map(|max_nodes| {
-                    budget_iteration_limit(&spec, max_nodes.saturating_sub(initial_counters.nodes))
+                    budget_iteration_limit(
+                        &spec,
+                        resume_frontier.as_deref(),
+                        max_nodes.saturating_sub(initial_counters.nodes),
+                    )
                 });
-        let config = GraphConfig::new()
+        let entry = if resume_frontier.is_some() {
+            ri_agent_graph::START
+        } else {
+            spec.entry.as_str()
+        };
+        let mut config = GraphConfig::new()
             .with_recursion_limit(
                 budget_iteration_limit
                     .unwrap_or(base_iteration_limit)
                     .min(base_iteration_limit),
             )
             .with_max_parallelism(spec.max_parallelism.unwrap_or(8));
+        // The engine only checkpoints threaded executions.
+        if recorder.is_some() {
+            config = config.with_thread_id(run_id);
+        }
         let graph = Arc::new(graph);
         // Wall-clock budgets cover the cancellable graph execution phase. The
         // compiler and runtime construction above are synchronous setup and
         // are intentionally outside the watchdog's accounting boundary.
         let started_at = Instant::now();
         let (handle, engine_cancel) =
-            rt.block_on(async { graph.execute_cancellable(&spec.entry, state, config) });
+            rt.block_on(async { graph.execute_cancellable(entry, state, config) });
         let timed_out = Arc::new(AtomicBool::new(false));
         let timeout_notify = Arc::new(Notify::new());
         let (timeout_complete, timeout_thread) = budgets
             .as_ref()
             .and_then(|budget| budget.max_wall_clock_ms)
             .map(|limit| {
+                let limit = limit.saturating_sub(initial_counters.wall_clock_ms);
                 let (complete_tx, complete_rx) = std::sync::mpsc::channel::<()>();
                 let timed_out = timed_out.clone();
                 let timeout_notify = timeout_notify.clone();
@@ -839,6 +907,10 @@ impl RunManager {
         }
         if let Some(thread) = timeout_thread {
             let _ = thread.join();
+        }
+        // Save the time the last step used, whether or not it finished.
+        if let Some(recorder) = &recorder {
+            recorder.note_usage(None, None);
         }
         let exported = rt.block_on(snapshot.export());
         let state_value = serde_json::to_value(exported).map_err(|e| e.to_string())?;
@@ -899,9 +971,7 @@ impl RunManager {
             // Observed from the shared pre-invocation reservation counter, so
             // the terminal record matches actual provider attempts (including
             // failed or timed-out attempts).
-            llm_calls: initial_counters
-                .llm_calls
-                .saturating_add(observed_llm_calls),
+            llm_calls: observed_llm_calls,
             wall_clock_ms: initial_counters
                 .wall_clock_ms
                 .saturating_add(started_at.elapsed().as_millis().min(u64::MAX as u128) as u64),
@@ -1009,7 +1079,7 @@ impl RunManager {
             "provider":provider,"default_model":configured_model,"model_labels":model_labels,
             "core":{"api":"execute_cancellable","engine":"ri-agent-graph","observed_step_count":steps.len(),"observed_invocation_count":observed_invocations.len()},"terminal_output":terminal_output,"llm_invocations":observed_invocations,
             "dependency_envelopes":dependency_envelopes,"dependency_envelopes_complete":dependency_envelopes_complete,"replay_capability":if resumed { "deterministic_local_resume" } else { "integrity_only" },
-            "resume_supported":resumed,
+            "resume_supported":resumed,"resumed_from":resumed_from,
             "checkpoint":checkpoint_id.as_ref().zip(checkpoint_digest.as_ref()).map(|(id, digest)| serde_json::json!({"checkpoint_id":id,"checkpoint_digest":digest})),
             "approval":approval,
             "evidence_authority":if dependency_envelopes_complete { "local_capture_receipt_only; source_authority_not_verified" } else { "structural_unverified" },"persistence_status":"pending",
@@ -1097,6 +1167,7 @@ impl RunManager {
                     store,
                     initial_state: None,
                     initial_counters: BudgetCounters::default(),
+                    step_resume: None,
                 },
             ) {
                 terminalize_early_failure(&manager, &run_id, error);
@@ -1106,6 +1177,39 @@ impl RunManager {
             }
         });
     }
+    /// Continue a claimed step checkpoint as this new run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_step_resume<F>(
+        &self,
+        run_id: String,
+        spec: GraphSpec,
+        base_url: String,
+        model: String,
+        store: PersistentStore,
+        step_resume: StepResume,
+        on_completion: F,
+    ) where
+        F: FnOnce(RunRecord) + Send + 'static,
+    {
+        let manager = self.clone();
+        std::thread::spawn(move || {
+            let options = ExecuteOptions {
+                store: Some(store),
+                initial_state: None,
+                initial_counters: BudgetCounters::default(),
+                step_resume: Some(step_resume),
+            };
+            if let Err(error) =
+                manager.execute_with_options(&run_id, spec, base_url, model, options)
+            {
+                terminalize_early_failure(&manager, &run_id, error);
+            }
+            if let Some(record) = manager.get(&run_id) {
+                on_completion(record);
+            }
+        });
+    }
+
     pub fn cancel(&self, id: &str) -> Result<Value, String> {
         let cancellation = {
             let mut inner = self.inner.lock().map_err(|_| "run registry poisoned")?;
@@ -1283,9 +1387,9 @@ fn terminal_outcome(cancelled: bool, error: Option<&str>) -> TerminalOutcome {
 /// a superstep, so this prevents a later parallel frontier from starting after
 /// the budget is exhausted. Conditional edges are treated as possible edges;
 /// this can stop early, but never allows an over-budget frontier.
-fn budget_iteration_limit(spec: &GraphSpec, max_nodes: u64) -> usize {
+fn budget_iteration_limit(spec: &GraphSpec, start: Option<&[String]>, max_nodes: u64) -> usize {
     let graph_limit = spec.max_iterations.unwrap_or(64);
-    let mut frontier = vec![spec.entry.clone()];
+    let mut frontier = start.map_or_else(|| vec![spec.entry.clone()], <[String]>::to_vec);
     let mut observed = 0u64;
     let mut allowed = 0usize;
 

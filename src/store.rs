@@ -8,6 +8,7 @@ use crate::evidence::{
     WitnessCapture, WitnessError, WitnessRecord,
 };
 use crate::operator_auth::OperatorAction;
+use crate::step_checkpoint::StepCheckpoint;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -83,6 +84,18 @@ pub struct CheckpointApprovalRequest<'a> {
     pub prompt_digest: &'a str,
     pub allowed_decisions: &'a [String],
     pub expires_at: &'a str,
+}
+
+/// Never a run ID, which always starts with `run-`.
+const CANCELLED_MARKER: &str = "cancelled";
+
+pub enum StoredStep {
+    Missing,
+    Cancelled,
+    /// Already handed to the named run.
+    Resumed(String),
+    Corrupt,
+    Ready(Box<StepCheckpoint>),
 }
 
 pub struct CheckpointSave<'a> {
@@ -947,7 +960,172 @@ impl PersistentStore {
             [],
         )
         .map_err(|e| format!("checkpoint index migration error: {e}"))?;
+        // No foreign key: an older binary must still be able to delete runs.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS step_checkpoints (
+                run_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                mac TEXT NOT NULL,
+                resumed_by TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );",
+        )
+        .map_err(|e| format!("step checkpoint migration error: {e}"))?;
         Ok(())
+    }
+
+    // ── Step checkpoints (resume of failed or interrupted runs) ───────
+
+    fn step_mac(&self, payload_json: &str) -> Result<String, String> {
+        let key = self
+            .require_integrity_key()
+            .map_err(|_| "INTEGRITY_KEY_REQUIRED".to_owned())?;
+        Ok(hmac_sha256(
+            &serde_json::json!({"schema":"graph-step-checkpoint-v1","payload":payload_json}),
+            key,
+        ))
+    }
+
+    pub fn put_step_checkpoint(&self, checkpoint: &StepCheckpoint) -> Result<(), String> {
+        let payload = serde_json::to_string(checkpoint).map_err(|e| e.to_string())?;
+        let mac = self.step_mac(&payload)?;
+        let conn = self.conn.lock().map_err(|e| format!("lock error: {e}"))?;
+        conn.execute(
+            "INSERT INTO step_checkpoints (run_id, payload_json, mac) VALUES (?1, ?2, ?3)
+             ON CONFLICT(run_id) DO UPDATE SET payload_json = excluded.payload_json,
+                mac = excluded.mac, updated_at = datetime('now')
+             WHERE step_checkpoints.resumed_by IS NULL",
+            params![checkpoint.run_id, payload, mac],
+        )
+        .map_err(|e| format!("step checkpoint write error: {e}"))?;
+        Ok(())
+    }
+
+    pub fn delete_step_checkpoint(&self, run_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| format!("lock error: {e}"))?;
+        conn.execute(
+            "DELETE FROM step_checkpoints WHERE run_id = ?1",
+            params![run_id],
+        )
+        .map_err(|e| format!("step checkpoint delete error: {e}"))?;
+        Ok(())
+    }
+
+    /// Cancellation is final, even if the daemon dies before the run's outcome
+    /// is saved. The marker also blocks later checkpoint writes by the run.
+    pub fn cancel_step_checkpoint(&self, run_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| format!("lock error: {e}"))?;
+        conn.execute(
+            "INSERT INTO step_checkpoints (run_id, payload_json, mac, resumed_by)
+             VALUES (?1, '', '', ?2)
+             ON CONFLICT(run_id) DO UPDATE SET payload_json = '', mac = '', resumed_by = ?2
+             WHERE step_checkpoints.resumed_by IS NULL",
+            params![run_id, CANCELLED_MARKER],
+        )
+        .map_err(|e| format!("step checkpoint cancel error: {e}"))?;
+        Ok(())
+    }
+
+    pub fn load_step_checkpoint(&self, run_id: &str) -> Result<StoredStep, String> {
+        let row: Option<(String, String, Option<String>)> = {
+            let conn = self.conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            conn.query_row(
+                "SELECT payload_json, mac, resumed_by FROM step_checkpoints WHERE run_id = ?1",
+                params![run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| format!("step checkpoint read error: {e}"))?
+        };
+        let Some((payload, mac, resumed_by)) = row else {
+            return Ok(StoredStep::Missing);
+        };
+        if let Some(resumed_by) = resumed_by {
+            if resumed_by == CANCELLED_MARKER {
+                return Ok(StoredStep::Cancelled);
+            }
+            return Ok(StoredStep::Resumed(resumed_by));
+        }
+        if self.step_mac(&payload)? != mac {
+            return Ok(StoredStep::Corrupt);
+        }
+        match serde_json::from_str::<StepCheckpoint>(&payload) {
+            Ok(checkpoint) if checkpoint.run_id == run_id => {
+                Ok(StoredStep::Ready(Box::new(checkpoint)))
+            }
+            _ => Ok(StoredStep::Corrupt),
+        }
+    }
+
+    pub fn execution_status(&self, run_id: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("lock error: {e}"))?;
+        conn.query_row(
+            "SELECT status FROM executions WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("execution status error: {e}"))
+    }
+
+    /// Hand a checkpoint to a new run, atomically and at most once. The source
+    /// execution record is left as it ended. Returns false when another caller
+    /// already claimed it.
+    pub fn claim_step_resume(
+        &self,
+        source_run_id: &str,
+        next: &StepCheckpoint,
+        input_json: &str,
+    ) -> Result<bool, String> {
+        let payload = serde_json::to_string(next).map_err(|e| e.to_string())?;
+        let mac = self.step_mac(&payload)?;
+        let budgets = next.budgets.to_string();
+        let mut conn = self.conn.lock().map_err(|e| format!("lock error: {e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("resume transaction error: {e}"))?;
+        let claimed = tx
+            .execute(
+                "UPDATE step_checkpoints SET resumed_by = ?2, payload_json = '', mac = ''
+                 WHERE run_id = ?1 AND resumed_by IS NULL",
+                params![source_run_id, next.run_id],
+            )
+            .map_err(|e| format!("resume claim error: {e}"))?;
+        if claimed != 1 {
+            return Ok(false);
+        }
+        let has_daemon: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='daemon_instances')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("resume owner schema error: {e}"))?;
+        let owner: Option<String> = if has_daemon {
+            tx.query_row(
+                "SELECT instance_id FROM daemon_instances ORDER BY generation DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("resume owner error: {e}"))?
+        } else {
+            None
+        };
+        tx.execute(
+            "INSERT INTO executions (run_id, graph_name, graph_hash, owner_instance_id, status, input_json, budgets_json, started_at)
+             VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?6, datetime('now'))",
+            params![next.run_id, next.graph_id, next.graph_version, owner, input_json, budgets],
+        )
+        .map_err(|e| format!("resume execution error: {e}"))?;
+        tx.execute(
+            "INSERT INTO step_checkpoints (run_id, payload_json, mac) VALUES (?1, ?2, ?3)",
+            params![next.run_id, payload, mac],
+        )
+        .map_err(|e| format!("resume checkpoint error: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("resume commit error: {e}"))?;
+        Ok(true)
     }
 
     // ── Local source witnesses ───────────────────────────────────────
@@ -1565,6 +1743,7 @@ impl PersistentStore {
                 for table in [
                     "approval_requests",
                     "checkpoints",
+                    "step_checkpoints",
                     "events",
                     "template_outcome_links",
                     "terminal_receipts",
@@ -2010,6 +2189,7 @@ impl PersistentStore {
         for table in [
             "approval_requests",
             "checkpoints",
+            "step_checkpoints",
             "events",
             "template_outcome_links",
             "terminal_receipts",
@@ -2696,6 +2876,13 @@ impl PersistentStore {
         {
             return Err("injected terminal projection failure after events".into());
         }
+        if matches!(status, "completed" | "cancelled") {
+            tx.execute(
+                "DELETE FROM step_checkpoints WHERE run_id = ?1",
+                params![run_id],
+            )
+            .map_err(|e| format!("terminal step checkpoint error: {e}"))?;
+        }
         tx.execute(
             "INSERT INTO terminal_receipts (run_id, receipt_json, bundle_json, receipt_digest, bundle_digest) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(run_id) DO UPDATE SET receipt_json=excluded.receipt_json, bundle_json=excluded.bundle_json, receipt_digest=excluded.receipt_digest, bundle_digest=excluded.bundle_digest, persisted_at=datetime('now')",
@@ -2802,6 +2989,13 @@ impl PersistentStore {
                 params![run_id],
             )
             .map_err(|e| format!("recover execution update error: {e}"))?;
+            let has_step: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM step_checkpoints WHERE run_id = ?1 AND resumed_by IS NULL)",
+                    params![run_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("recover step checkpoint error: {e}"))?;
             if let Some(key) = key {
                 let receipt = serde_json::json!({
                     "schema": "agent-graph-recovery-receipt-v1",
@@ -2813,7 +3007,7 @@ impl PersistentStore {
                     "recovery": {
                         "prior_status": prior_status,
                         "reason": "daemon_restart",
-                        "resumable": false
+                        "resumable": has_step
                     }
                 });
                 let bundle = crate::evidence::bundle(
@@ -4247,6 +4441,15 @@ mod tests {
                 [],
             )
             .expect("event");
+        store
+            .conn
+            .lock()
+            .expect("conn")
+            .execute(
+                "INSERT INTO step_checkpoints (run_id, payload_json, mac) VALUES ('run-dead', '{}', 'm')",
+                [],
+            )
+            .expect("step checkpoint");
         let request = OperatorRetentionRequest {
             request_digest: "sha256:purge-run-req".into(),
             action: OperatorAction::PurgeRun,
@@ -4284,6 +4487,10 @@ mod tests {
             )
             .expect("event count");
         assert_eq!(events, 0);
+        assert!(matches!(
+            store.load_step_checkpoint("run-dead"),
+            Ok(StoredStep::Missing)
+        ));
         // Replay-safe: same request returns the same receipt without re-deleting.
         let replay = store.purge_run(&request).expect("replay");
         assert!(matches!(replay, OperatorRetentionResult::Replayed { .. }));
