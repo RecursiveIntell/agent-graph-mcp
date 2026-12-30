@@ -6,7 +6,7 @@ Instructions for AI coding agents (Claude Code, Codex, Cursor, Copilot, etc.) wo
 
 `agent-graph-mcp` is an MCP server that exposes the `ri-agent-graph` runtime engine as 25 typed tools. It compiles declarative JSON workflow specs, executes LLM graphs with parallel fan-out, checkpoint/resume, human-in-the-loop approvals, source witnessing, and HMAC-authenticated receipts.
 
-**Stack:** Rust (edition 2021, MSRV 1.75), Tokio async, rmcp, SQLite.
+**Stack:** Rust (edition 2021, MSRV 1.89), Tokio async, rmcp, SQLite.
 
 ## Build, test, lint
 
@@ -69,7 +69,7 @@ tests/
 - **Tool handlers return `Result<Json<Output>, ErrorData>`** — the `Output` struct carries the JSON schema required by MCP spec.
 - **Tests go in `#[cfg(test)] mod tests` at file bottom** (unit) or in `tests/` (integration).
 - **Do not add new dependencies without a clear reason.** Prefer extending the existing stack.
-- **Schema migrations** go in `src/migrations.rs` with versioned migration functions.
+- **Schema migrations** go in `src/migrations.rs` with versioned migration functions. New tables owned by `PersistentStore` are created idempotently in `store.rs`, so direct mode gets them too.
 - **Graph spec validation** happens at `graph_create` time — invalid specs are rejected before execution.
 
 ## What NOT to do

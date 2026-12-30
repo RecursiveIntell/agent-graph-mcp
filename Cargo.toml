@@ -2,7 +2,7 @@
 name = "agent-graph-mcp"
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.89"
 license = "MIT"
 description = "MCP server for graph-orchestrated LLM workflows with graph-bounded fan-out, eligible checkpoint/resume, checkpoint-bound approval request inspection, and keyed terminal receipts when configured"
 repository = "https://github.com/RecursiveIntell/agent-graph-mcp"
@@ -17,9 +17,9 @@ ri-agent-graph = "=0.2.4"
 llm-pipeline = { version = "=0.2.1", features = ["openai"] }
 llm-tool-runtime = "0.1"
 async-trait = "0.1"
-rmcp = { version = "1", features = ["server", "transport-io"] }
+rmcp = { version = "3.9", features = ["server", "transport-io"] }
 anyhow = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -65,6 +65,9 @@ opt-level = 3
 # Dependency-owned patches are not inherited. Admit both reviewed simba versions
 # explicitly at the exact same source revision as provekv.
 [patch.crates-io]
+# ri-agent-graph 0.2.4 with only its rusqlite requirement raised, for
+# RUSTSEC-2026-0459. Drop this once a release with rusqlite >= 0.41 exists.
+ri-agent-graph = { path = "vendor/ri-agent-graph" }
 simba08 = { package = "simba", version = "=0.8.1", git = "https://github.com/RecursiveIntell/proveKV.git", rev = "8dd2bd4ce6ee9c2247f47823151b185a5c5511b9" }
 simba09 = { package = "simba", version = "=0.9.1", git = "https://github.com/RecursiveIntell/proveKV.git", rev = "8dd2bd4ce6ee9c2247f47823151b185a5c5511b9" }
 

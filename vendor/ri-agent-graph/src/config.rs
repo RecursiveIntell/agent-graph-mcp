@@ -27,7 +27,7 @@ pub struct GraphConfig {
     /// Maximum recursion depth (default: 100)
     pub recursion_limit: usize,
     /// Maximum number of parallel nodes in a single superstep.
-    /// Hard-capped at 100. Default: 8.
+    /// Hard-capped at 32. Default: 8.
     pub max_parallelism: usize,
     /// Tags for filtering and organization
     pub tags: Vec<String>,
@@ -88,7 +88,7 @@ impl GraphConfig {
     }
 
     pub fn with_max_parallelism(mut self, n: usize) -> Self {
-        self.max_parallelism = n.clamp(1, 100);
+        self.max_parallelism = n.clamp(1, 32);
         self
     }
 

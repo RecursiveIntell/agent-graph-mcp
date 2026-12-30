@@ -832,3 +832,38 @@ fn a_checkpoint_written_again_after_a_failed_write_is_current() {
     assert_eq!(done["receipt"]["resumed_from"]["frontier"], json!(["b"]));
     assert_eq!(count(&provider, "a"), 1);
 }
+
+#[test]
+fn a_database_from_before_this_feature_gains_the_table_on_restart() {
+    let (url, provider) = start_provider();
+    let mut d = Daemon::new(&url);
+    d.create(chain("upgrade"));
+    let before = d.start("upgrade", Value::Null);
+    d.wait(&before);
+    // What the previous release leaves behind: current schema version, no table.
+    d.db()
+        .execute_batch("DROP TABLE step_checkpoints")
+        .expect("drop");
+    let version = |d: &Daemon| -> (i64, i64) {
+        d.db()
+            .query_row(
+                "SELECT MAX(version), COUNT(*) FROM schema_migrations",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("version")
+    };
+    let was = version(&d);
+    d.crash_and_restart();
+
+    assert_eq!(version(&d), was);
+    assert_eq!(
+        d.call("graph_run_get", json!({"run_id":before}))["data"]["status"],
+        "completed"
+    );
+    provider.lock().unwrap().fail = vec!["b".into()];
+    let failed = d.start("upgrade", Value::Null);
+    d.wait(&failed);
+    provider.lock().unwrap().fail.clear();
+    assert_eq!(d.resume_and_wait(&failed)["status"], "completed");
+}

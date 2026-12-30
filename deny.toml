@@ -1,5 +1,13 @@
 [advisories]
-# Current cargo-deny enforces vulnerabilities by default. No advisory waivers.
+# Current cargo-deny enforces vulnerabilities by default. Vulnerability,
+# unsoundness and yanked findings are never waived.
+ignore = [
+    # chrono has no patched or maintained release to move to; this is not a
+    # known vulnerability. It is used here and by ri-agent-graph, llm-pipeline
+    # and llm-tool-runtime, so removing it needs releases of those crates.
+    # Same deferral as the Libraries workspace. Review 2027-05.
+    "RUSTSEC-2026-0543",
+]
 unmaintained = "all"
 yanked = "deny"
 [bans]
@@ -7,6 +15,8 @@ multiple-versions = "warn"
 [licenses]
 # Explicit operator approval: Unicode-3.0 and CDLA-Permissive-2.0.
 allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-DFS-2016", "Unicode-3.0", "CDLA-Permissive-2.0"]
+# foldhash (Zlib, permissive) arrives with rusqlite 0.41's hash tables.
+exceptions = [{ crate = "foldhash", allow = ["Zlib"] }]
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

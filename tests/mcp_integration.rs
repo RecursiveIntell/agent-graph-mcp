@@ -1093,7 +1093,7 @@ fn readme_claim_wording_guard() {
     assert!(readme.contains("The commands above are suggested local validation, not a report that those commands have passed for a particular checkout."));
     assert!(!readme.contains("The selected local candidate suite passed on 2026-11-16"));
     assert!(!readme.contains("a previous README snapshot reported a failure"));
-    assert!(readme.contains("No GitHub Actions workflows are present under `.github/workflows/`; other CI systems and remote checks are not assessed here."));
+    assert!(readme.contains("GitHub Actions workflows under `.github/workflows/` run formatting, Clippy, tests and a `cargo-deny` dependency check."));
     assert!(!readme.contains("No CI workflow is configured at this source revision."));
     assert!(readme.contains(
         "parallel fan-out subject to graph limits; Codex App Server worker processes are subject to their configured process-admission limit"
@@ -1124,7 +1124,7 @@ fn readme_claim_wording_guard() {
     assert!(readme.contains("worker-process admission is a separate bound; neither establishes provider-side concurrency"));
     assert!(!readme.contains("subject to graph and provider-worker limits"));
     assert!(readme.contains("accepted values: `minimal`, `low`, `medium`, `high`, `xhigh`"));
-    assert!(readme.contains("no GitHub Actions workflows under `.github/workflows/`"));
+    assert!(readme.contains("their results apply only to the revision they ran on."));
     assert!(readme.contains("operator-decision and resume steps are illustrative only"));
     assert!(!readme.contains("Durable approvals are SQLite-backed decisions"));
     assert!(!readme.contains("an operator making a decision"));

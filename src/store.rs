@@ -86,6 +86,11 @@ pub struct CheckpointApprovalRequest<'a> {
     pub expires_at: &'a str,
 }
 
+/// SQLite integers are signed; refuse values that do not fit.
+fn sql_int(value: u64) -> Result<i64, String> {
+    i64::try_from(value).map_err(|_| format!("integer out of range: {value}"))
+}
+
 /// Never a run ID, which always starts with `run-`.
 const CANCELLED_MARKER: &str = "cancelled";
 
@@ -960,6 +965,8 @@ impl PersistentStore {
             [],
         )
         .map_err(|e| format!("checkpoint index migration error: {e}"))?;
+        // Created here with the other store tables, not in `migrations.rs`: that
+        // runs only in the daemon and skips databases already at its version.
         // No foreign key: an older binary must still be able to delete runs.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS step_checkpoints (
@@ -1438,7 +1445,7 @@ impl PersistentStore {
                 "inbound_subgraph_refs": inbound_subgraph_refs,
                 "tombstoned": tombstoned,
             }));
-            let review_satisfied = review_after.as_deref().map_or(true, |value| {
+            let review_satisfied = review_after.as_deref().is_none_or(|value| {
                 DateTime::parse_from_rfc3339(value)
                     .map(|review_at| review_at.with_timezone(&Utc) <= Utc::now())
                     .unwrap_or(false)
@@ -2865,7 +2872,7 @@ impl PersistentStore {
         for (seq, event_type, event_json) in events {
             tx.execute(
                 "INSERT INTO events (run_id, seq, event_type, event_json) VALUES (?1, ?2, ?3, ?4)",
-                params![run_id, *seq, event_type, event_json],
+                params![run_id, sql_int(*seq)?, event_type, event_json],
             )
             .map_err(|e| format!("terminal event insert error: {e}"))?;
         }
@@ -3740,7 +3747,7 @@ impl PersistentStore {
         conn.execute(
             "INSERT OR IGNORE INTO events (run_id, seq, event_type, event_json)
              VALUES (?1, ?2, ?3, ?4)",
-            params![run_id, seq, event_type, event_json],
+            params![run_id, sql_int(seq)?, event_type, event_json],
         )
         .map_err(|e| format!("save_event error: {e}"))?;
         Ok(())
@@ -3757,8 +3764,8 @@ impl PersistentStore {
             .prepare("SELECT seq, event_json FROM events WHERE run_id = ?1 AND seq >= ?2 ORDER BY seq LIMIT ?3")
             .map_err(|e| format!("load events error: {e}"))?;
         let events: Vec<Value> = stmt
-            .query_map(params![run_id, cursor, limit.min(200) as i64], |row| {
-                let seq: u64 = row.get(0)?;
+            .query_map(params![run_id, sql_int(cursor)?, limit.min(200) as i64], |row| {
+                let seq: i64 = row.get(0)?;
                 let event_json: String = row.get(1)?;
                 let event = serde_json::from_str::<Value>(&event_json)
                     .unwrap_or_else(|_| serde_json::json!({"receipt":"terminal event persisted with reduced fidelity"}));
@@ -3777,20 +3784,23 @@ impl PersistentStore {
         if !exists {
             return Ok(None);
         }
-        let first: u64 = conn
+        let first: i64 = conn
             .query_row(
                 "SELECT MIN(seq) FROM events WHERE run_id = ?1",
                 params![run_id],
                 |row| row.get(0),
             )
             .map_err(|e| format!("load events first cursor error: {e}"))?;
-        let next_cursor: u64 = conn
+        let first = u64::try_from(first).map_err(|_| "negative event cursor".to_owned())?;
+        let next_cursor: i64 = conn
             .query_row(
                 "SELECT COALESCE(MAX(seq) + 1, 0) FROM events WHERE run_id = ?1",
                 params![run_id],
                 |row| row.get(0),
             )
             .map_err(|e| format!("load events next cursor error: {e}"))?;
+        let next_cursor =
+            u64::try_from(next_cursor).map_err(|_| "negative event cursor".to_owned())?;
         Ok(Some(
             serde_json::json!({"run_id":run_id,"events":events,"next_cursor":next_cursor,"gap":cursor<first,"truncated":false,"dropped":first,"projection":"terminal_persisted_projection","replay_capability":"integrity_only","replayable_execution":false,"resume_supported":false}),
         ))

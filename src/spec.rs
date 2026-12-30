@@ -630,7 +630,7 @@ fn validate_node(node: &NodeSpec, ids: &BTreeSet<&str>) -> Result<(), String> {
                 .config
                 .get("output_key")
                 .and_then(Value::as_str)
-                .map_or(true, str::is_empty)
+                .is_none_or(str::is_empty)
             {
                 return Err(format!(
                     "LLM node '{}' with evidence_required requires config.output_key",
@@ -774,7 +774,7 @@ fn validate_node(node: &NodeSpec, ids: &BTreeSet<&str>) -> Result<(), String> {
             .config
             .get("graph_name")
             .and_then(Value::as_str)
-            .map_or(true, str::is_empty)
+            .is_none_or(str::is_empty)
     {
         return Err(format!("subgraph '{}' requires config.graph_name", node.id));
     }
