@@ -21,7 +21,7 @@
 ### Prerequisites
 
 - An LLM endpoint (local Ollama, or any OpenAI-compatible API)
-- Node.js ≥ 18 (for npx) or Rust ≥ 1.75 (for cargo install)
+- Node.js ≥ 18 (for npx) or Rust ≥ 1.89 (for cargo install)
 - A model supported by your configured endpoint. Examples below use `llama3.2:3b` (pull with `ollama pull llama3.2:3b`); replace `--model` with a supported model.
 
 ### npx (recommended)
@@ -351,7 +351,7 @@ cargo build --release
 cargo test --lib --test daemon_recovery --test mcp_integration
 ```
 
-**Test evidence boundary:** No GitHub Actions workflows are present under `.github/workflows/`; other CI systems and remote checks are not assessed here. The commands above are suggested local validation, not a report that those commands have passed for a particular checkout. Check the exact source revision and current remote checks separately before relying on test evidence.
+**Test evidence boundary:** GitHub Actions workflows under `.github/workflows/` are configured to run formatting, Clippy, tests, and a `cargo-deny` dependency check. The commands above are suggested local validation, not a report that those commands have passed for a particular checkout. Check the exact source revision and current remote checks separately before relying on test evidence.
 
 ## Troubleshooting
 
@@ -369,7 +369,7 @@ cargo test --lib --test daemon_recovery --test mcp_integration
 
 - **Source version:** The checked-in `Cargo.toml` declares `agent-graph-mcp` 0.3.0. Check crates.io and npm independently for published versions and package contents; a source version does not certify either release.
 - **Platforms:** The source and examples target Unix-socket operation. This review did not run Linux, macOS, or Windows installation and runtime checks.
-- **CI boundary:** this source snapshot has no GitHub Actions workflows under `.github/workflows/`; other CI systems and remote checks are not assessed here.
+- **CI boundary:** GitHub Actions workflows are configured to run formatting, Clippy, tests, and a dependency check; results apply only to the revision they ran on.
 - **Durable execution** requires the daemon. Direct mode is ephemeral.
 - **Graph-level parallelism:** configurable from 1 through 100 per graph (default 8). This is a graph scheduling bound, not a claim about provider-side concurrency; Codex worker admission limits Codex worker processes.
 - **LLM providers:** OpenAI-compatible transport is implemented. Check each endpoint and model in the target environment; see [Provider and model configuration](#provider-and-model-configuration) for setup examples.

@@ -21,7 +21,7 @@ cargo clippy --all-targets -- -D warnings
 cargo deny check
 ```
 
-**Prerequisites:** Rust ≥ 1.75, an LLM endpoint for integration testing (local Ollama or any OpenAI-compatible API).
+**Prerequisites:** Rust ≥ 1.89, an LLM endpoint for integration testing (local Ollama or any OpenAI-compatible API).
 
 ## Development workflow
 
