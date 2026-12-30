@@ -6,7 +6,7 @@ Instructions for AI coding agents (Claude Code, Codex, Cursor, Copilot, etc.) wo
 
 `agent-graph-mcp` is an MCP server that exposes the `ri-agent-graph` runtime engine as 25 typed tools. It compiles declarative JSON workflow specs, executes LLM graphs with parallel fan-out, checkpoint/resume, human-in-the-loop approvals, source witnessing, and HMAC-authenticated receipts.
 
-**Stack:** Rust (edition 2021, MSRV 1.75), Tokio async, rmcp, SQLite.
+**Stack:** Rust (edition 2021, MSRV 1.89), Tokio async, rmcp, SQLite.
 
 ## Build, test, lint
 

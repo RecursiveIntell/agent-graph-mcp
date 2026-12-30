@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "ri-agent-graph"
-version = "0.2.2"
+version = "0.2.4"
 build = false
 include = [
     "src/",
@@ -28,7 +28,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Graph-based agent orchestration for Rust — LangGraph-inspired execution engine with checkpointing, parallel fan-out/fan-in, interrupt/resume, and event streaming"
+description = "Run 9 agents at once — graph-based agent orchestration for Rust with parallel fan-out (up to 16 nodes), fan-in joins, checkpointing, interrupt/resume, and event streaming"
 homepage = "https://github.com/RecursiveIntell/ri-agent-graph"
 documentation = "https://docs.rs/ri-agent-graph"
 readme = "README.md"
@@ -190,7 +190,7 @@ features = ["serde"]
 version = "0.3"
 
 [dependencies.rusqlite]
-version = "0.32"
+version = "0.41"
 features = ["bundled"]
 optional = true
 

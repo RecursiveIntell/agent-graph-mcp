@@ -1039,7 +1039,7 @@ impl AgentGraphServer {
         let _ = host_grant; // unmanaged compatibility path; no grant is consumed
         let input = input.unwrap_or(Value::Null);
         ensure_size(&input, MAX_INPUT_BYTES, "execution input").map_err(invalid_params)?;
-        let sync = mode.as_deref().map_or(true, |m| m == "sync");
+        let sync = mode.as_deref().is_none_or(|m| m == "sync");
         if sync {
             tracing::warn!(
                 "graph_execute sync mode is deprecated — use graph_run_start + graph_run_get"
@@ -2430,7 +2430,7 @@ impl AgentGraphServer {
             Ok(Some(record))
                 if run_id
                     .as_deref()
-                    .map_or(true, |run_id| record.run_id == run_id) =>
+                    .is_none_or(|run_id| record.run_id == run_id) =>
             {
                 Ok(output_with_meta(
                     checkpoint_value(&record),

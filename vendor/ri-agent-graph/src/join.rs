@@ -90,17 +90,17 @@ impl Node for JoinNode {
         // Collect values from input keys
         let mut inputs = Vec::new();
         for key in &self.input_keys {
-            let Some(value) = state.get_opt::<Value>(key).await? else {
-                return Err(AgentGraphError::ExecutionError(format!(
-                    "JoinNode: required input key '{key}' is missing"
-                )));
-            };
-            if value.is_null() {
-                return Err(AgentGraphError::ExecutionError(format!(
-                    "JoinNode: required input key '{key}' is null"
-                )));
-            }
+            let value: Value = state.get_opt::<Value>(key).await?.unwrap_or(Value::Null);
             inputs.push((key.clone(), value));
+        }
+
+        // Validate that we have at least some non-null inputs
+        let has_data = inputs.iter().any(|(_, v)| !v.is_null());
+        if !has_data {
+            return Err(AgentGraphError::ExecutionError(format!(
+                "JoinNode: no data found for input keys {:?}",
+                self.input_keys
+            )));
         }
 
         // Apply merge function
