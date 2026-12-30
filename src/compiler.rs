@@ -18,6 +18,7 @@ use crate::nodes::{
     RunContext, SubgraphExecutor, SubgraphNode, ToolNode, TransformConfig, TransformNode,
 };
 use crate::spec::{effective_node_timeout_ms, GraphSpec, NodeType, ReducerKind};
+use crate::step_checkpoint::StepRecorder;
 use serde_json::Value;
 
 // ---------------------------------------------------------------------------
@@ -311,6 +312,13 @@ pub struct CompileContext {
     pub subgraph_depth: Arc<AtomicU32>,
     /// Maximum allowed subgraph nesting depth.
     pub subgraph_limit: u32,
+    /// Accounts budget reservations toward the run's step checkpoint.
+    pub recorder: Option<StepRecorder>,
+    /// Save the state and next nodes after every step. Off for subgraphs,
+    /// which are replayed as part of their parent node.
+    pub save_steps: bool,
+    /// Start from these nodes instead of the declared entry.
+    pub resume_frontier: Option<Vec<String>>,
 }
 
 struct Collector(Arc<Mutex<Vec<GraphEvent>>>);
@@ -358,6 +366,7 @@ pub fn compile(spec: &GraphSpec, cx: CompileContext) -> Result<AgentGraph, Strin
         subgraph: cx.subgraph.clone(),
         subgraph_depth: cx.subgraph_depth.clone(),
         subgraph_limit: cx.subgraph_limit,
+        recorder: cx.recorder.clone(),
     };
     let mut builder = AgentGraph::builder()
         .with_name(&spec.name)
@@ -806,7 +815,19 @@ pub fn compile(spec: &GraphSpec, cx: CompileContext) -> Result<AgentGraph, Strin
             builder = builder.add_node(&node.id, boxed);
         }
     }
-    builder = builder.set_entry_point(&spec.entry);
+    if cx.save_steps {
+        if let Some(recorder) = cx.recorder {
+            builder = builder.with_checkpointer(recorder);
+        }
+    }
+    match cx.resume_frontier {
+        Some(frontier) => {
+            for node in frontier {
+                builder = builder.add_edge(ri_agent_graph::START, node);
+            }
+        }
+        None => builder = builder.set_entry_point(&spec.entry),
+    }
     for edge in &spec.edges {
         let target = if edge.to == "END" {
             ri_agent_graph::END
@@ -857,6 +878,9 @@ mod tests {
             subgraph: None,
             subgraph_depth: Arc::new(AtomicU32::new(0)),
             subgraph_limit: 4,
+            recorder: None,
+            save_steps: false,
+            resume_frontier: None,
         }
     }
 
@@ -1028,6 +1052,7 @@ mod tests {
             subgraph: None,
             subgraph_depth: Arc::new(AtomicU32::new(0)),
             subgraph_limit: 4,
+            recorder: None,
         }
     }
 

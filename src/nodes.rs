@@ -21,6 +21,7 @@ use tokio::sync::Notify;
 
 use crate::evidence::validate_research_evidence;
 use crate::model_executor::ExecutorHandle;
+use crate::step_checkpoint::StepRecorder;
 use crate::tool_exec::ToolExecContext;
 
 #[derive(Clone)]
@@ -41,6 +42,8 @@ pub struct RunContext {
     /// Run-scoped cap on actual node executions, including parallel branches.
     pub node_calls: Arc<AtomicU64>,
     pub max_nodes: Option<u64>,
+    /// Persists reservations so a resumed run cannot spend them twice.
+    pub recorder: Option<StepRecorder>,
     /// Optional model invocation executor for local backends.
     pub executor: ExecutorHandle,
     /// Shared typed ledger of observed invocations for the terminal receipt.
@@ -111,11 +114,21 @@ impl RunContext {
     /// so failed and timed-out attempts still count and concurrent nodes cannot
     /// race past the budget. A denied attempt leaves the counter unchanged.
     pub fn reserve_llm_attempt(&self) -> Result<u64> {
-        reserve_counter(&self.llm_calls, self.max_llm_calls, "BUDGET_EXHAUSTED")
+        let used = reserve_counter(&self.llm_calls, self.max_llm_calls, "BUDGET_EXHAUSTED")?;
+        if let Some(recorder) = &self.recorder {
+            recorder.note_usage(Some(used), None);
+            ensure_recordable(recorder)?;
+        }
+        Ok(used)
     }
 
     pub fn reserve_node(&self) -> Result<u64> {
-        reserve_counter(&self.node_calls, self.max_nodes, "MAX_NODES_EXCEEDED")
+        let used = reserve_counter(&self.node_calls, self.max_nodes, "MAX_NODES_EXCEEDED")?;
+        if let Some(recorder) = &self.recorder {
+            recorder.note_usage(None, Some(used));
+            ensure_recordable(recorder)?;
+        }
+        Ok(used)
     }
 
     /// Obtain a fresh owner claim immediately before every provider attempt.
@@ -165,6 +178,16 @@ impl RunContext {
             return Err(AgentGraphError::PayloadError("HOST_OWNER_DENIED".into()));
         }
         Ok(())
+    }
+}
+
+fn ensure_recordable(recorder: &StepRecorder) -> Result<()> {
+    if recorder.may_continue() {
+        Ok(())
+    } else {
+        Err(AgentGraphError::PayloadError(
+            "CHECKPOINT_PERSISTENCE_FAILURE".into(),
+        ))
     }
 }
 
@@ -564,6 +587,7 @@ mod tests {
             max_llm_calls: None,
             node_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             max_nodes: None,
+            recorder: None,
             executor: crate::model_executor::ExecutorHandle::none(),
             llm_invocations: Arc::new(std::sync::Mutex::new(Vec::new())),
             subgraph: None,
@@ -1252,6 +1276,7 @@ mod tool_node_lifecycle_tests {
             max_llm_calls: None,
             node_calls: Arc::new(AtomicU64::new(0)),
             max_nodes: None,
+            recorder: None,
             executor: crate::model_executor::ExecutorHandle::none(),
             llm_invocations: Arc::new(Mutex::new(Vec::new())),
             subgraph: None,

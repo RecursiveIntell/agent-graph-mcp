@@ -28,6 +28,7 @@ pub mod run_artifact;
 pub mod run_manager;
 pub mod server;
 pub mod spec;
+pub mod step_checkpoint;
 pub mod store;
 pub mod templates;
 pub mod tool_runtime;

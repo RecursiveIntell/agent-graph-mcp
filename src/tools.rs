@@ -344,6 +344,10 @@ pub struct RunResumeParams {
     pub checkpoint_id: Option<String>,
     #[serde(default)]
     pub run_id: Option<String>,
+    /// Replace the original budgets when resuming a failed or interrupted run.
+    /// Usage already spent still counts against the new limits.
+    #[serde(default)]
+    pub budgets: Option<Value>,
 }
 
 // ─── Local source witnesses ──────────────────────────────────────────

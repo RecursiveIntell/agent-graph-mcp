@@ -1,6 +1,6 @@
 # agent-graph-mcp
 
-**Compose multi-step LLM workflows with parallel fan-out subject to graph limits; Codex App Server worker processes are subject to their configured process-admission limit.** This MCP server exposes `ri-agent-graph` for declarative graphs with typed joins. With daemon SQLite storage and an integrity key configured, checkpoint/resume is available only for eligible deterministic-local linear `passthrough`/`state_transform` chains. Durable checkpoint approvals require the same key; approval decisions are not exposed through the model-facing MCP tools.
+**Compose multi-step LLM workflows with parallel fan-out subject to graph limits; Codex App Server worker processes are subject to their configured process-admission limit.** This MCP server exposes `ri-agent-graph` for declarative graphs with typed joins. With daemon SQLite storage and an integrity key configured, eligible failed or interrupted runs can be [resumed from saved state at the last completed step](#resuming-an-eligible-failed-or-interrupted-run), and pre-execution checkpoints are available for eligible deterministic-local linear `passthrough`/`state_transform` chains. Durable checkpoint approvals require the same key; approval decisions are not exposed through the model-facing MCP tools.
 
 [![Crates.io](https://img.shields.io/crates/v/agent-graph-mcp)](https://crates.io/crates/agent-graph-mcp)
 [![docs.rs](https://img.shields.io/docsrs/agent-graph-mcp)](https://docs.rs/agent-graph-mcp)
@@ -10,7 +10,7 @@
 
 ![Architecture diagram showing MCP client connecting via stdin/stdout to the agent-graph-mcp proxy, which communicates over Unix socket to the agent-graph-mcpd daemon backed by SQLite](assets/architecture.svg)
 
-> **Expose the `ri-agent-graph` runtime engine over MCP.** Compile declarative JSON workflow specs and run graphs synchronously or with the separate asynchronous run-start tools. With daemon SQLite storage and an integrity key configured, eligible deterministic-local linear `passthrough`/`state_transform` chains can be checkpointed and resumed; approval decisions are not exposed through the model-facing MCP tools. Source witnesses can be captured; durable SQLite terminal receipts are HMAC-authenticated when an integrity key is configured.
+> **Expose the `ri-agent-graph` runtime engine over MCP.** Compile declarative JSON workflow specs and run graphs synchronously or with the separate asynchronous run-start tools. With daemon SQLite storage and an integrity key configured, eligible failed or interrupted runs can be resumed from saved state at the last completed step, and eligible deterministic-local linear `passthrough`/`state_transform` chains can be checkpointed before execution; approval decisions are not exposed through the model-facing MCP tools. Source witnesses can be captured; durable SQLite terminal receipts are HMAC-authenticated when an integrity key is configured.
 
 ## Who is this for?
 
@@ -313,7 +313,7 @@ MCP Client ──→ agent-graph-mcp (proxy) ──Unix socket──→ agent-gr
 
 ![Conceptual HITL approval workflow; operator-decision and resume steps are illustrative only and are not exposed as a model-facing decision flow in this snapshot](assets/hitl-workflow.svg)
 
-With daemon SQLite storage and an integrity key configured, checkpoint-bound approval requests and metadata can be stored and inspected. The current model-facing tools expose request/list/get operations but do not submit approval decisions. Checkpoint/resume is limited to eligible deterministic-local linear `passthrough` and `state_transform` chains; LLM, router, join, parallel, loop, subgraph and `human_approval` nodes are outside that resume subset. The presence of a `human_approval` node does not establish a durable operator-decision/resume path or permission to execute an external action.
+With daemon SQLite storage and an integrity key configured, checkpoint-bound approval requests and metadata can be stored and inspected. The current model-facing tools expose request/list/get operations but do not submit approval decisions. Pre-execution checkpoints (`checkpoint: true`) are limited to eligible deterministic-local linear `passthrough` and `state_transform` chains. Resuming a failed or interrupted run is separate and covers LLM graphs; see below. The presence of a `human_approval` node does not establish a durable operator-decision/resume path or permission to execute an external action.
 
 ## Tools
 
@@ -327,6 +327,37 @@ This list describes the source router, including run triage and paginated verifi
 **Templates:** `graph_template_list`, `graph_template_instantiate`, `graph_template_candidates`, `graph_template_outcomes`
 **Receipts & status:** `graph_policy_check`, `graph_run_receipt`, `graph_status`
 **Retention:** `graph_retention_review`, `graph_retention_set`
+
+
+## Resuming an eligible failed or interrupted run
+
+Requires daemon SQLite storage and `AGENT_GRAPH_INTEGRITY_KEY_PATH`.
+
+```jsonc
+graph_run_get    { "run_id": "run-…" }   // reports "resume_available"
+graph_run_resume { "run_id": "run-…" }   // returns a new run_id
+graph_run_resume { "run_id": "run-…", "budgets": { "max_llm_calls": 20 } }
+```
+
+- Resume is manual. Restarting the daemon never spends model calls.
+- The new run starts at the first unfinished step, with the state saved after the
+  last finished one and the graph version the original run used. The original run
+  record is not changed, and each run can be resumed at most once; a resumed run that
+  fails can be resumed in turn.
+- A step is the unit of resume. In a parallel step, branches that had already
+  returned are called again. A subgraph node replays its whole subgraph.
+- Budgets count across the whole chain of runs, including calls that failed or
+  were in flight at a crash. If a budget is spent, pass new `budgets` explicitly.
+  Wall-clock time is saved when a node starts or a step ends, so time spent
+  between that point and a crash is not counted.
+- Refused: steps containing `tool` or `external` nodes (the effect may already
+  have happened), steps waiting on `human_approval`, completed or cancelled runs,
+  managed (host-grant) runs, and runs started before this feature existed.
+- The new run uses the daemon's current provider and default model. The original
+  ones are recorded in the receipt under `resumed_from`.
+- Saved state is stored unencrypted in the daemon database, signed with the
+  integrity key, and removed when a run completes or is cancelled. Failed runs
+  keep it until they are resumed or purged.
 
 ## Ecosystem
 

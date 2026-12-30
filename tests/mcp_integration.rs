@@ -1101,8 +1101,12 @@ fn readme_claim_wording_guard() {
     assert!(readme.contains("configurable from 1 through 100 per graph (default 8)"));
     assert!(!readme.contains("16 nodes per parallel fan-out"));
     assert!(readme.contains(
-        "With daemon SQLite storage and an integrity key configured, checkpoint/resume is available only for eligible deterministic-local linear"
+        "pre-execution checkpoints are available for eligible deterministic-local linear"
     ));
+    // Step resume is manual, replays the unfinished step, and refuses effects.
+    assert!(readme.contains("Resume is manual. Restarting the daemon never spends model calls."));
+    assert!(readme.contains("A step is the unit of resume."));
+    assert!(readme.contains("Refused: steps containing `tool` or `external` nodes"));
     assert!(
         readme.contains("approval decisions are not exposed through the model-facing MCP tools")
     );

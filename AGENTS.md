@@ -69,7 +69,7 @@ tests/
 - **Tool handlers return `Result<Json<Output>, ErrorData>`** — the `Output` struct carries the JSON schema required by MCP spec.
 - **Tests go in `#[cfg(test)] mod tests` at file bottom** (unit) or in `tests/` (integration).
 - **Do not add new dependencies without a clear reason.** Prefer extending the existing stack.
-- **Schema migrations** go in `src/migrations.rs` with versioned migration functions.
+- **Schema migrations** go in `src/migrations.rs` with versioned migration functions. New tables owned by `PersistentStore` are created idempotently in `store.rs`, so direct mode gets them too.
 - **Graph spec validation** happens at `graph_create` time — invalid specs are rejected before execution.
 
 ## What NOT to do
